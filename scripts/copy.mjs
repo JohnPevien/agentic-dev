@@ -60,38 +60,75 @@ function parseArgs(argv) {
 }
 
 function assertNotGlobalPath(p) {
-  // Canonicalize so a symlinked path can't dodge the denylist.
+  // Canonicalize so a symlinked path can't dodge the denylist. realpathSync
+  // only works when the target exists, so canonicalize the nearest existing
+  // ancestor and re-append the missing rest: a not-yet-created path under a
+  // symlinked parent still resolves through the link.
   const canonical = (x) => {
-    try {
-      return fs.realpathSync(x);
-    } catch {
-      return path.resolve(x);
+    const abs = path.resolve(x);
+    let cur = abs;
+    const rest = [];
+    while (!fs.existsSync(cur)) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      rest.unshift(path.basename(cur));
+      cur = parent;
     }
+    let base;
+    try {
+      base = fs.realpathSync(cur);
+    } catch {
+      base = cur;
+    }
+    return rest.length ? path.join(base, ...rest) : base;
   };
   const resolved = canonical(p);
-  const home = process.env.HOME || process.env.USERPROFILE || "";
-  const forbidden = new Set(
-    [
-      home,
-      path.join(home, ".muse"),
-      path.join(home, ".claude"),
-      path.join(home, ".config"),
-      path.join(home, ".agents"),
-      path.join(home, ".gitconfig"),
-      path.join(home, ".gitconfig-personal"),
-      "/",
-      "/tmp",
-    ]
-      .filter(Boolean)
-      .map(canonical)
-  );
-  if (forbidden.has(resolved)) {
-    console.error(`Refusing to write to global/forbidden path: ${resolved}`);
-    console.error(`This copier is project-local — it only writes inside the target project dir you pass.`);
-    process.exit(2);
-  }
   if (!resolved || resolved === ".") {
     console.error(`Invalid target: ${p}`);
+    process.exit(2);
+  }
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const isWin = process.platform === "win32";
+  // Windows paths are case-insensitive; compare case-folded there.
+  const fold = (x) => (isWin ? x.toLowerCase() : x);
+  // Exact-match denylist: the target itself must never be a global path.
+  const forbiddenExact = new Set(
+    [
+      ...(home ? [home] : []),
+      ...(home
+        ? [
+            path.join(home, ".muse"),
+            path.join(home, ".claude"),
+            path.join(home, ".config"),
+            path.join(home, ".agents"),
+            path.join(home, ".gitconfig"),
+            path.join(home, ".gitconfig-personal"),
+          ]
+        : []),
+      "/",
+      "/tmp",
+    ].map((x) => fold(canonical(x)))
+  );
+  // Under-path denylist: only the sensitive home subdirectories. The home
+  // directory itself (and "/" and "/tmp") are exact-match only — rejecting
+  // everything under home would break normal use, since projects normally
+  // live under home, and rejecting everything under /tmp would break the
+  // documented /tmp/test-* targets.
+  const forbiddenDirs = (
+    home
+      ? [
+          path.join(home, ".muse"),
+          path.join(home, ".claude"),
+          path.join(home, ".config"),
+          path.join(home, ".agents"),
+        ]
+      : []
+  ).map((x) => fold(canonical(x)));
+  const foldedResolved = fold(resolved);
+  const isUnder = (child, dir) => child.startsWith(dir + path.sep);
+  if (forbiddenExact.has(foldedResolved) || forbiddenDirs.some((d) => isUnder(foldedResolved, d))) {
+    console.error(`Refusing to write to global/forbidden path: ${resolved}`);
+    console.error(`This copier is project-local — it only writes inside the target project dir you pass.`);
     process.exit(2);
   }
 }
@@ -147,18 +184,24 @@ function mergeIntoTarget(existing, variant, rel, block) {
   const end = `<!-- agentic-dev:end -->`;
   const startEsc = start.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const endEsc = end.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  // Non-greedy match to the FIRST end tag at line start. Line-anchoring keeps
-  // an inline end-tag string inside merged content (e.g. _shared/AGENTS.md
-  // documents the tag format as text) from truncating the match.
-  const re = new RegExp(`${startEsc}[\\s\\S]*?^${endEsc}`, "m");
-  if (existing != null && re.test(existing)) {
-    // Two start tags means two blocks — replacing only the first would orphan
-    // the second, so fail loudly instead of silently eating content.
+  // Duplicate check FIRST, before the regex: two start tags means two
+  // blocks — replacing only the first would orphan the second, so fail
+  // loudly instead of silently eating content. Running this only after a
+  // regex match let a malformed block (e.g. indented end tag) fall through
+  // to append and duplicate on every rerun.
+  if (existing != null && existing.includes(start)) {
     const startCount = existing.split(start).length - 1;
     if (startCount !== 1) {
       console.error(`Refusing to merge ${rel}: found ${startCount} ${start} tags (expected 1). Remove the duplicate block by hand.`);
       process.exit(1);
     }
+  }
+  // Non-greedy match to the FIRST end tag at line start, allowing leading
+  // whitespace before the end tag. Line-anchoring keeps an inline end-tag
+  // string inside merged content (e.g. _shared/AGENTS.md documents the tag
+  // format as text) from truncating the match.
+  const re = new RegExp(`${startEsc}[\\s\\S]*?^[ \\t]*${endEsc}`, "m");
+  if (existing != null && re.test(existing)) {
     // replace existing block
     const next = existing.replace(re, block);
     if (next === existing) return { next, changed: false, mode: "SKIP" };
