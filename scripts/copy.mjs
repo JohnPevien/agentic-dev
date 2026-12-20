@@ -88,9 +88,9 @@ function assertNotGlobalPath(p) {
     process.exit(2);
   }
   const home = process.env.HOME || process.env.USERPROFILE || "";
-  const isWin = process.platform === "win32";
-  // Windows paths are case-insensitive; compare case-folded there.
-  const fold = (x) => (isWin ? x.toLowerCase() : x);
+  // Windows and macOS paths are case-insensitive; compare case-folded there.
+  const foldCase = ["win32", "darwin"].includes(process.platform);
+  const fold = (x) => (foldCase ? x.toLowerCase() : x);
   // Exact-match denylist: the target itself must never be a global path.
   const forbiddenExact = new Set(
     [
